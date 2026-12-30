@@ -1,0 +1,13 @@
+FROM rust:1.85-slim AS builder
+WORKDIR /app
+COPY Cargo.toml Cargo.lock* ./
+COPY crates/protocol crates/protocol
+COPY crates/signaling-server crates/signaling-server
+RUN cargo build --release -p nobar-signaling-server
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /app/target/release/nobar-signaling-server /usr/local/bin/nobar-signaling-server
+ENV NOBAR_BIND_ADDR=0.0.0.0:8787
+EXPOSE 8787
+CMD ["nobar-signaling-server"]

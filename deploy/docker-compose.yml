@@ -1,0 +1,25 @@
+services:
+  signaling-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.signaling
+    restart: unless-stopped
+    environment:
+      NOBAR_BIND_ADDR: "0.0.0.0:8787"
+      RUST_LOG: "nobar_signaling_server=info"
+      # Replace YOUR_PUBLIC_IP and credentials for production TURN relay.
+      NOBAR_ICE_SERVERS_JSON: >-
+        [
+          {"urls":["stun:stun.l.google.com:19302"]},
+          {"urls":["turn:YOUR_PUBLIC_IP:3478"],"username":"nobar","credential":"CHANGE_ME_STRONG_SECRET"}
+        ]
+    ports:
+      - "8787:8787"
+
+  coturn:
+    image: coturn/coturn:4.6.2
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./turnserver.conf.example:/etc/coturn/turnserver.conf:ro
+    command: ["-c", "/etc/coturn/turnserver.conf"]
