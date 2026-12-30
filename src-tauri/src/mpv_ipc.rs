@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -15,15 +16,15 @@ use uuid::Uuid;
 
 #[derive(Debug, Error)]
 pub enum MpvError {
-    #[error("Koneksi IPC mpv gagal: {0}")]
+    #[error("Could not talk to the video window: {0}")]
     Io(#[from] std::io::Error),
-    #[error("Timeout menunggu kanal IPC mpv siap")]
+    #[error("The video window took too long to open. Please try again.")]
     ConnectTimeout,
-    #[error("Format JSON IPC tidak valid: {0}")]
+    #[error("Could not read response from the video window.")]
     Json(#[from] serde_json::Error),
-    #[error("mpv belum terhubung")]
+    #[error("The video window is not open yet.")]
     NotConnected,
-    #[error("Gagal meluncurkan proses mpv: {0}")]
+    #[error("Could not start the video player: {0}")]
     Spawn(String),
 }
 
@@ -38,6 +39,8 @@ pub struct MpvSnapshot {
     pub buffering: bool,
     pub eof_reached: bool,
     pub media_title: Option<String>,
+    pub ontop: bool,
+    pub last_error: Option<String>,
 }
 
 impl Default for MpvSnapshot {
@@ -51,6 +54,8 @@ impl Default for MpvSnapshot {
             buffering: false,
             eof_reached: false,
             media_title: None,
+            ontop: false,
+            last_error: None,
         }
     }
 }
@@ -67,6 +72,7 @@ pub enum MpvLocalEvent {
     EofReached(bool),
     PositionUpdated(f64),
     SpeedUpdated(f64),
+    PlaybackError(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,6 +81,8 @@ pub struct ParsedIpcLine {
     pub name: Option<String>,
     pub data: Option<Value>,
     pub error: Option<String>,
+    pub reason: Option<String>,
+    pub file_error: Option<String>,
 }
 
 pub fn parse_ipc_line(line: &str) -> Result<ParsedIpcLine, MpvError> {
@@ -84,7 +92,37 @@ pub fn parse_ipc_line(line: &str) -> Result<ParsedIpcLine, MpvError> {
         name: val.get("name").and_then(Value::as_str).map(ToOwned::to_owned),
         data: val.get("data").cloned(),
         error: val.get("error").and_then(Value::as_str).map(ToOwned::to_owned),
+        reason: val.get("reason").and_then(Value::as_str).map(ToOwned::to_owned),
+        file_error: val
+            .get("file_error")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
     })
+}
+
+pub fn friendly_playback_error(file_error: Option<&str>, stderr_lines: &[String]) -> String {
+    let stderr_blob = stderr_lines.join(" ").to_lowercase();
+    if stderr_blob.contains("ytdl") || stderr_blob.contains("youtube-dl") {
+        return "This web link needs web video support (yt-dlp). Check Settings > Advanced or share your screen instead.".to_string();
+    }
+    if stderr_blob.contains("403") || stderr_blob.contains("forbidden") {
+        return "This video link blocked access (403). Try a different link or share your screen instead.".to_string();
+    }
+    if stderr_blob.contains("404") || stderr_blob.contains("not found") {
+        return "That video link could not be found (404). Double-check the link.".to_string();
+    }
+    match file_error {
+        Some("loading failed") => {
+            "Could not load this video. Check that the link works or that the file is not damaged.".to_string()
+        }
+        Some("unrecognized file format") => {
+            "This file or link format isn't playable directly. Try another video or share your screen.".to_string()
+        }
+        Some(other) if !other.trim().is_empty() => {
+            format!("Could not play this video ({other}).")
+        }
+        _ => "Could not play this video. Double-check the file or link and try again.".to_string(),
+    }
 }
 
 pub fn make_command_line(request_id: u64, command: Vec<Value>) -> String {
@@ -226,6 +264,7 @@ pub struct MpvManager {
     child: Arc<Mutex<Option<Child>>>,
     snapshot: Arc<RwLock<MpvSnapshot>>,
     echo_guard: Arc<Mutex<EchoGuard>>,
+    stderr_lines: Arc<Mutex<VecDeque<String>>>,
     next_req_id: Arc<Mutex<u64>>,
     event_tx: mpsc::UnboundedSender<MpvLocalEvent>,
 }
@@ -237,6 +276,7 @@ impl MpvManager {
             child: Arc::new(Mutex::new(None)),
             snapshot: Arc::new(RwLock::new(MpvSnapshot::default())),
             echo_guard: Arc::new(Mutex::new(EchoGuard::default())),
+            stderr_lines: Arc::new(Mutex::new(VecDeque::with_capacity(30))),
             next_req_id: Arc::new(Mutex::new(1)),
             event_tx,
         }
@@ -253,17 +293,37 @@ impl MpvManager {
     #[cfg(windows)]
     pub async fn launch(&self, mpv_path: &Path, ytdlp_path: Option<&str>) -> Result<(), MpvError> {
         self.shutdown().await;
+        self.stderr_lines.lock().await.clear();
 
         let pipe_path = generate_ipc_path();
         let args = build_mpv_args(&pipe_path, ytdlp_path);
 
-        let child = Command::new(mpv_path)
+        let mut child = Command::new(mpv_path)
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| MpvError::Spawn(e.to_string()))?;
+
+        if let Some(stderr) = child.stderr.take() {
+            let buf = self.stderr_lines.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    debug!(target: "mpv_stderr", "{trimmed}");
+                    let mut guard = buf.lock().await;
+                    if guard.len() >= 30 {
+                        guard.pop_front();
+                    }
+                    guard.push_back(trimmed.to_string());
+                }
+            });
+        }
 
         *self.child.lock().await = Some(child);
 
@@ -278,7 +338,7 @@ impl MpvManager {
     #[cfg(not(windows))]
     pub async fn launch(&self, _mpv_path: &Path, _ytdlp_path: Option<&str>) -> Result<(), MpvError> {
         Err(MpvError::Spawn(
-            "Unix socket adaptor belum diaktifkan pada build Windows-first MVP.".to_string(),
+            "This build currently supports Windows only.".to_string(),
         ))
     }
 
@@ -314,12 +374,15 @@ impl MpvManager {
 
         let snapshot = self.snapshot.clone();
         let echo_guard = self.echo_guard.clone();
+        let stderr_lines = self.stderr_lines.clone();
         let event_tx = self.event_tx.clone();
         let transport_slot = self.transport.clone();
 
         tokio::spawn(async move {
             while let Some(raw_line) = line_rx.recv().await {
-                if let Err(err) = handle_ipc_line(&raw_line, &snapshot, &echo_guard, &event_tx).await
+                if let Err(err) =
+                    handle_ipc_line(&raw_line, &snapshot, &echo_guard, &stderr_lines, &event_tx)
+                        .await
                 {
                     debug!("ignoring malformed mpv IPC line: {err}");
                 }
@@ -359,8 +422,17 @@ impl MpvManager {
             guard.suppress_pause(Duration::from_millis(800));
             guard.suppress_seek(Duration::from_millis(800));
         }
+        self.stderr_lines.lock().await.clear();
+        self.snapshot.write().await.last_error = None;
         self.send_command(vec![json!("loadfile"), json!(target), json!("replace")])
             .await
+    }
+
+    pub async fn set_ontop(&self, ontop: bool) -> Result<(), MpvError> {
+        self.send_command(vec![json!("set_property"), json!("ontop"), json!(ontop)])
+            .await?;
+        self.snapshot.write().await.ontop = ontop;
+        Ok(())
     }
 
     pub async fn set_pause_remote(&self, paused: bool) -> Result<(), MpvError> {
@@ -427,6 +499,7 @@ async fn handle_ipc_line(
     raw_line: &str,
     snapshot: &Arc<RwLock<MpvSnapshot>>,
     echo_guard: &Arc<Mutex<EchoGuard>>,
+    stderr_lines: &Arc<Mutex<VecDeque<String>>>,
     event_tx: &mpsc::UnboundedSender<MpvLocalEvent>,
 ) -> Result<(), MpvError> {
     let parsed = parse_ipc_line(raw_line)?;
@@ -434,7 +507,18 @@ async fn handle_ipc_line(
         return Ok(());
     };
 
+    if event_name == "end-file" {
+        if parsed.reason.as_deref() == Some("error") {
+            let lines: Vec<String> = stderr_lines.lock().await.iter().cloned().collect();
+            let friendly = friendly_playback_error(parsed.file_error.as_deref(), &lines);
+            snapshot.write().await.last_error = Some(friendly.clone());
+            let _ = event_tx.send(MpvLocalEvent::PlaybackError(friendly));
+        }
+        return Ok(());
+    }
+
     if event_name == "playback-restart" {
+        snapshot.write().await.last_error = None;
         let suppressed = echo_guard.lock().await.seek_suppressed();
         if !suppressed {
             let pos = snapshot.read().await.time_pos;
@@ -593,5 +677,29 @@ mod tests {
         assert!(args
             .iter()
             .any(|a| a == r"--script-opts=ytdl_hook-ytdl_path=C:\bin\yt-dlp.exe"));
+    }
+
+    #[tokio::test]
+    async fn surfaces_friendly_end_file_playback_errors() {
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let manager = MpvManager::new(ev_tx);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mock = Arc::new(MockTransport { sent });
+        let (line_tx, line_rx) = mpsc::unbounded_channel();
+
+        manager.attach_transport(mock, line_rx).await.unwrap();
+        let _ = ev_rx.recv().await.unwrap(); // Connected
+
+        line_tx
+            .send(r#"{"event":"end-file","reason":"error","file_error":"unrecognized file format"}"#.to_string())
+            .unwrap();
+
+        match ev_rx.recv().await.unwrap() {
+            MpvLocalEvent::PlaybackError(msg) => {
+                assert!(msg.contains("format isn't playable"));
+            }
+            other => panic!("expected PlaybackError, got {other:?}"),
+        }
+        assert!(manager.snapshot().await.last_error.is_some());
     }
 }

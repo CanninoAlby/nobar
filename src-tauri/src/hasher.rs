@@ -9,9 +9,9 @@ pub const PARTIAL_HASH_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum HashError {
-    #[error("File tidak ditemukan atau tidak bisa diakses: {0}")]
+    #[error("Could not find or open this video file: {0}")]
     Io(#[from] std::io::Error),
-    #[error("Task hash gagal dijalankan: {0}")]
+    #[error("Could not finish checking this video file: {0}")]
     Join(#[from] tokio::task::JoinError),
 }
 

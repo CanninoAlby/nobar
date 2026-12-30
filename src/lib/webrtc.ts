@@ -13,6 +13,8 @@ interface PeerEntry {
   makingOffer: boolean;
   ignoreOffer: boolean;
   isSettingRemoteAnswerPending: boolean;
+  pendingCandidates: RTCIceCandidateInit[];
+  disconnectTimer: number | null;
 }
 
 function toRtcIceServers(configs: IceServerConfig[]): RTCIceServer[] {
@@ -68,6 +70,8 @@ export class WebRtcMeshManager {
       makingOffer: false,
       ignoreOffer: false,
       isSettingRemoteAnswerPending: false,
+      pendingCandidates: [],
+      disconnectTimer: null,
     };
 
     if (this.localStream) {
@@ -119,15 +123,44 @@ export class WebRtcMeshManager {
     };
 
     pc.onconnectionstatechange = () => {
-      const map: Record<RTCPeerConnectionState, P2pStatus> = {
+      const store = useNobarStore.getState();
+      if (pc.connectionState === "connected") {
+        if (entry.disconnectTimer !== null) {
+          window.clearTimeout(entry.disconnectTimer);
+          entry.disconnectTimer = null;
+        }
+        store.setP2pStatus(remotePeerId, "connected");
+        return;
+      }
+      if (pc.connectionState === "disconnected") {
+        store.setP2pStatus(remotePeerId, "reconnecting");
+        if (entry.disconnectTimer === null) {
+          entry.disconnectTimer = window.setTimeout(() => {
+            entry.disconnectTimer = null;
+            if (pc.connectionState === "disconnected") {
+              try {
+                pc.restartIce();
+              } catch {
+                useNobarStore.getState().setP2pStatus(remotePeerId, "failed");
+              }
+            }
+          }, 3000);
+        }
+        return;
+      }
+      if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+        if (entry.disconnectTimer !== null) {
+          window.clearTimeout(entry.disconnectTimer);
+          entry.disconnectTimer = null;
+        }
+        store.setP2pStatus(remotePeerId, pc.connectionState);
+        return;
+      }
+      const map: Record<"new" | "connecting", P2pStatus> = {
         new: "new",
         connecting: "connecting",
-        connected: "connected",
-        disconnected: "failed",
-        failed: "failed",
-        closed: "closed",
       };
-      useNobarStore.getState().setP2pStatus(remotePeerId, map[pc.connectionState]);
+      store.setP2pStatus(remotePeerId, map[pc.connectionState]);
     };
 
     pc.onnegotiationneeded = async () => {
@@ -202,6 +235,20 @@ export class WebRtcMeshManager {
         await pc.setRemoteDescription(desc);
         entry.isSettingRemoteAnswerPending = false;
 
+        // Flush ICE candidates buffered before remote description arrived
+        if (entry.pendingCandidates.length > 0) {
+          const queued = entry.pendingCandidates.splice(0);
+          for (const candidate of queued) {
+            try {
+              await pc.addIceCandidate(candidate);
+            } catch (err) {
+              if (!entry.ignoreOffer) {
+                console.warn("Buffered ICE candidate error", err);
+              }
+            }
+          }
+        }
+
         if (desc.type === "offer") {
           await pc.setLocalDescription();
           if (pc.localDescription) {
@@ -216,12 +263,17 @@ export class WebRtcMeshManager {
           }
         }
       } else if (signal.signalType === "ice_candidate") {
+        const init: RTCIceCandidateInit = {
+          candidate: signal.candidate,
+          sdpMid: signal.sdpMid ?? null,
+          sdpMLineIndex: signal.sdpMLineIndex ?? null,
+        };
+        if (!pc.remoteDescription) {
+          entry.pendingCandidates.push(init);
+          return;
+        }
         try {
-          await pc.addIceCandidate({
-            candidate: signal.candidate,
-            sdpMid: signal.sdpMid ?? null,
-            sdpMLineIndex: signal.sdpMLineIndex ?? null,
-          });
+          await pc.addIceCandidate(init);
         } catch (err) {
           if (!entry.ignoreOffer) {
             console.warn("ICE candidate error", err);
@@ -236,19 +288,35 @@ export class WebRtcMeshManager {
   removePeer(peerId: string) {
     const entry = this.peers.get(peerId);
     if (!entry) return;
+    if (entry.disconnectTimer !== null) {
+      window.clearTimeout(entry.disconnectTimer);
+      entry.disconnectTimer = null;
+    }
     entry.dc?.close();
     entry.pc.close();
     this.peers.delete(peerId);
     useNobarStore.getState().setRemoteStream(peerId, null);
   }
 
-  broadcastEphemeral(msg: EphemeralPeerMessage) {
+  broadcastEphemeral(msg: EphemeralPeerMessage): number {
     const payload = JSON.stringify(msg);
+    let sent = 0;
     for (const entry of this.peers.values()) {
       if (entry.dc && entry.dc.readyState === "open") {
         entry.dc.send(payload);
+        sent += 1;
       }
     }
+    return sent;
+  }
+
+  hasOpenDataChannel(): boolean {
+    for (const entry of this.peers.values()) {
+      if (entry.dc && entry.dc.readyState === "open") {
+        return true;
+      }
+    }
+    return false;
   }
 
   sendEphemeralTo(peerId: string, msg: EphemeralPeerMessage) {
@@ -284,12 +352,16 @@ export class WebRtcMeshManager {
     try {
       if (nextMic) {
         if (!this.localStream || this.localStream.getAudioTracks().length === 0) {
+          const audioConstraints: MediaTrackConstraints = {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          };
+          if (store.selectedMicId) {
+            audioConstraints.deviceId = { exact: store.selectedMicId };
+          }
           const audioStream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              echoCancellation: true,
-              noiseSuppression: true,
-              autoGainControl: true,
-            },
+            audio: audioConstraints,
           });
           if (!this.localStream) {
             this.localStream = audioStream;
@@ -318,9 +390,10 @@ export class WebRtcMeshManager {
         type: "update_peer_state",
         micEnabled: nextMic,
       });
-    } catch (err) {
+    } catch {
       store.setLocalMediaState({
-        mediaWarning: `Akses mikrofon gagal: ${err instanceof Error ? err.message : String(err)}`,
+        mediaWarning:
+          "Could not access your microphone. Check Windows microphone permissions and try again.",
       });
     }
   }
@@ -330,8 +403,15 @@ export class WebRtcMeshManager {
     const nextCam = !store.localCamOn;
     try {
       if (nextCam) {
+        const videoConstraints: MediaTrackConstraints = {
+          width: { ideal: 640 },
+          height: { ideal: 360 },
+        };
+        if (store.selectedCamId) {
+          videoConstraints.deviceId = { exact: store.selectedCamId };
+        }
         const videoStream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 640 }, height: { ideal: 360 } },
+          video: videoConstraints,
         });
         if (!this.localStream) {
           this.localStream = videoStream;
@@ -361,9 +441,69 @@ export class WebRtcMeshManager {
         type: "update_peer_state",
         camEnabled: nextCam,
       });
-    } catch (err) {
+    } catch {
       store.setLocalMediaState({
-        mediaWarning: `Akses kamera gagal: ${err instanceof Error ? err.message : String(err)}`,
+        mediaWarning:
+          "Could not access your camera. Check Windows camera permissions and try again.",
+      });
+    }
+  }
+
+  async switchAudioDevice(deviceId: string | null): Promise<void> {
+    const store = useNobarStore.getState();
+    store.setSelectedMicId(deviceId);
+    if (!store.localMicOn || !this.localStream) return;
+    try {
+      const audioConstraints: MediaTrackConstraints = {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      };
+      if (deviceId) audioConstraints.deviceId = { exact: deviceId };
+      const fresh = await navigator.mediaDevices.getUserMedia({
+        audio: audioConstraints,
+      });
+      for (const old of this.localStream.getAudioTracks()) {
+        old.stop();
+        this.localStream.removeTrack(old);
+      }
+      for (const track of fresh.getAudioTracks()) {
+        this.localStream.addTrack(track);
+      }
+      this.syncUserMediaTracks(this.localStream);
+      store.setLocalMediaState({ localStream: this.localStream, mediaWarning: null });
+    } catch {
+      store.setLocalMediaState({
+        mediaWarning: "Could not switch to that microphone. Try another device in Settings.",
+      });
+    }
+  }
+
+  async switchVideoDevice(deviceId: string | null): Promise<void> {
+    const store = useNobarStore.getState();
+    store.setSelectedCamId(deviceId);
+    if (!store.localCamOn || !this.localStream) return;
+    try {
+      const videoConstraints: MediaTrackConstraints = {
+        width: { ideal: 640 },
+        height: { ideal: 360 },
+      };
+      if (deviceId) videoConstraints.deviceId = { exact: deviceId };
+      const fresh = await navigator.mediaDevices.getUserMedia({
+        video: videoConstraints,
+      });
+      for (const old of this.localStream.getVideoTracks()) {
+        old.stop();
+        this.localStream.removeTrack(old);
+      }
+      for (const track of fresh.getVideoTracks()) {
+        this.localStream.addTrack(track);
+      }
+      this.syncUserMediaTracks(this.localStream);
+      store.setLocalMediaState({ localStream: this.localStream, mediaWarning: null });
+    } catch {
+      store.setLocalMediaState({
+        mediaWarning: "Could not switch to that camera. Try another device in Settings.",
       });
     }
   }
@@ -385,7 +525,7 @@ export class WebRtcMeshManager {
       const hasAudio = displayStream.getAudioTracks().length > 0;
       const warning = hasAudio
         ? null
-        : "Screen-share aktif tanpa audio sistem (runtime WebView2 tidak menyediakan track audio untuk sumber ini).";
+        : "Sharing video only (no sound). Check 'Share audio' when picking a screen, or load a video link so everyone hears it clearly.";
 
       for (const entry of this.peers.values()) {
         for (const track of displayStream.getTracks()) {
@@ -409,9 +549,9 @@ export class WebRtcMeshManager {
         type: "update_peer_state",
         screenSharing: true,
       });
-    } catch (err) {
+    } catch {
       store.setLocalMediaState({
-        mediaWarning: `Screen-share dibatalkan atau gagal: ${err instanceof Error ? err.message : String(err)}`,
+        mediaWarning: "Screen sharing was cancelled or could not start.",
       });
     }
   }

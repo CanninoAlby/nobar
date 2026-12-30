@@ -44,9 +44,9 @@ export function DriftSparkline({ values, className }: DriftSparklineProps) {
       height={height}
       className={className}
       role="img"
-      aria-label={`Grafik drift 32 sampel terakhir, saat ini ${latest >= 0 ? "+" : ""}${latest.toFixed(2)} detik`}
+      aria-label={`Sync timing chart for the last 32 checks, currently ${latest >= 0 ? "+" : ""}${latest.toFixed(2)} seconds`}
     >
-      <title>Drift (detik), 32 sampel terakhir</title>
+      <title>Sync difference (seconds), last 32 checks</title>
       <line
         x1={0}
         y1={midY}

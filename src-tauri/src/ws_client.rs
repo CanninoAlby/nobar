@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,11 +12,11 @@ use tracing::{debug, info};
 
 #[derive(Debug, Error)]
 pub enum WsClientError {
-    #[error("Gagal terhubung ke signaling server: {0}")]
+    #[error("Could not reach the room server: {0}")]
     Connect(String),
-    #[error("Koneksi WebSocket belum aktif")]
+    #[error("Not connected to a room yet.")]
     NotConnected,
-    #[error("Gagal serialisasi pesan: {0}")]
+    #[error("Could not prepare message to send.")]
     Json(#[from] serde_json::Error),
 }
 
@@ -29,6 +30,8 @@ pub fn now_epoch_ms() -> i64 {
 #[derive(Clone)]
 pub struct WsConnection {
     tx: Arc<Mutex<Option<mpsc::UnboundedSender<ClientMessage>>>>,
+    intentional_close: Arc<AtomicBool>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Default for WsConnection {
@@ -41,6 +44,8 @@ impl WsConnection {
     pub fn new() -> Self {
         Self {
             tx: Arc::new(Mutex::new(None)),
+            intentional_close: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -48,9 +53,11 @@ impl WsConnection {
         &self,
         url: &str,
         inbound_tx: mpsc::UnboundedSender<ServerMessage>,
-        on_disconnect: impl FnOnce() + Send + 'static,
+        on_unexpected_disconnect: impl FnOnce() + Send + 'static,
     ) -> Result<(), WsClientError> {
         self.disconnect().await;
+        let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.intentional_close.store(false, Ordering::SeqCst);
 
         let (ws_stream, _) = connect_async(url)
             .await
@@ -59,7 +66,7 @@ impl WsConnection {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ClientMessage>();
 
         *self.tx.lock().await = Some(out_tx);
-        info!(url = %url, "connected to signaling server");
+        info!(url = %url, gen = my_gen, "connected to signaling server");
 
         let writer = tokio::spawn(async move {
             while let Some(msg) = out_rx.recv().await {
@@ -74,6 +81,8 @@ impl WsConnection {
         });
 
         let tx_slot = self.tx.clone();
+        let intentional_flag = self.intentional_close.clone();
+        let gen_slot = self.generation.clone();
         tokio::spawn(async move {
             while let Some(frame) = ws_receiver.next().await {
                 match frame {
@@ -96,9 +105,14 @@ impl WsConnection {
                     }
                 }
             }
-            *tx_slot.lock().await = None;
+            let is_current = gen_slot.load(Ordering::SeqCst) == my_gen;
+            if is_current {
+                *tx_slot.lock().await = None;
+            }
             writer.abort();
-            on_disconnect();
+            if is_current && !intentional_flag.load(Ordering::SeqCst) {
+                on_unexpected_disconnect();
+            }
         });
 
         Ok(())
@@ -117,6 +131,8 @@ impl WsConnection {
     }
 
     pub async fn disconnect(&self) {
+        self.intentional_close.store(true, Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(tx) = self.tx.lock().await.take() {
             drop(tx);
         }
@@ -172,5 +188,64 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn intentional_disconnect_skips_unexpected_callback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(AppState::new(IceServerConfig::default_public_stun()));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = WsConnection::new();
+        let (rx_tx, _rx) = mpsc::unbounded_channel();
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_clone = fired.clone();
+        client
+            .connect(&format!("ws://{addr}/ws"), rx_tx, move || {
+                fired_clone.store(true, Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+
+        client.disconnect().await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(!fired.load(Ordering::SeqCst));
+        assert!(!client.is_connected().await);
+    }
+
+    #[tokio::test]
+    async fn server_drop_triggers_unexpected_disconnect_callback() {
+        use tokio::sync::oneshot;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (close_tx, close_rx) = oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _ = close_rx.await;
+            let _ = ws.close(None).await;
+            drop(ws);
+        });
+
+        let client = WsConnection::new();
+        let (rx_tx, _rx) = mpsc::unbounded_channel();
+        let (disc_tx, disc_rx) = oneshot::channel::<()>();
+        client
+            .connect(&format!("ws://{addr}/ws"), rx_tx, move || {
+                let _ = disc_tx.send(());
+            })
+            .await
+            .unwrap();
+
+        let _ = close_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(2), disc_rx)
+            .await
+            .expect("expected unexpected disconnect callback after server drop")
+            .ok();
+        assert!(!client.is_connected().await);
     }
 }

@@ -120,6 +120,10 @@ export function App() {
         listenTelemetry((tel) => useNobarStore.getState().pushTelemetry(tel)),
         listenConnection((ev) => {
           const s = useNobarStore.getState();
+          if (ev.status === "reconnecting") {
+            s.setReconnecting(true, ev.reason ?? "Reconnecting...");
+            return;
+          }
           s.setConnected(ev.connected, ev.reason ?? null);
           if (!ev.connected && ev.reason) {
             meshManager.dispose();

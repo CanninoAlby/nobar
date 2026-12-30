@@ -209,6 +209,8 @@ export interface MpvSnapshot {
   buffering: boolean;
   eofReached: boolean;
   mediaTitle?: string;
+  ontop?: boolean;
+  lastError?: string;
 }
 
 export interface SyncTelemetry {
@@ -223,5 +225,7 @@ export interface SyncTelemetry {
 
 export interface ConnectionEvent {
   connected: boolean;
+  status?: "connected" | "reconnecting" | "disconnected";
+  attempt?: number;
   reason?: string;
 }

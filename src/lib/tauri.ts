@@ -77,6 +77,18 @@ export async function getMpvState(): Promise<MpvSnapshot> {
   return invoke<MpvSnapshot>("get_mpv_state");
 }
 
+export async function setMpvOntop(ontop: boolean): Promise<MpvSnapshot> {
+  return invoke<MpvSnapshot>("set_mpv_ontop", { ontop });
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
+  return invoke("open_external_url", { url });
+}
+
 export async function loadLocalMedia(
   path: string,
   broadcastToRoom: boolean,

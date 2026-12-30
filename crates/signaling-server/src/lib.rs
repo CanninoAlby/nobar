@@ -283,7 +283,7 @@ impl AppState {
             send_error(
                 tx,
                 ErrorCode::InvalidMessage,
-                format!("Nickname wajib 1..={MAX_NICKNAME_LEN} karakter."),
+                format!("Display name must be 1 to {MAX_NICKNAME_LEN} characters."),
             );
             return;
         };
@@ -323,7 +323,7 @@ impl AppState {
             send_error(
                 tx,
                 ErrorCode::InvalidMessage,
-                format!("Nickname wajib 1..={MAX_NICKNAME_LEN} karakter."),
+                format!("Display name must be 1 to {MAX_NICKNAME_LEN} characters."),
             );
             return;
         };
@@ -332,14 +332,22 @@ impl AppState {
 
         let mut guard = self.inner.write().await;
         let Some(room) = guard.rooms.get_mut(&normalized_code) else {
-            send_error(tx, ErrorCode::RoomNotFound, "Kode room tidak ditemukan.");
+            send_error(
+                tx,
+                ErrorCode::RoomNotFound,
+                "We couldn't find that room code. Double-check the 6 characters and try again.",
+            );
             return;
         };
 
         if let Some(hash) = &room.password {
             let supplied = password.unwrap_or_default();
             if !hash.verify(&supplied) {
-                send_error(tx, ErrorCode::InvalidPassword, "Password room salah.");
+                send_error(
+                    tx,
+                    ErrorCode::InvalidPassword,
+                    "That room password isn't right. Please try again.",
+                );
                 return;
             }
         }
@@ -348,7 +356,7 @@ impl AppState {
             send_error(
                 tx,
                 ErrorCode::RoomFull,
-                format!("Room penuh (maks {MAX_ROOM_PARTICIPANTS} peserta)."),
+                format!("This room is full (up to {MAX_ROOM_PARTICIPANTS} people)."),
             );
             return;
         }
@@ -362,7 +370,7 @@ impl AppState {
             send_error(
                 tx,
                 ErrorCode::NicknameTaken,
-                "Nickname sudah dipakai di room ini.",
+                "Someone in this room is already using that name. Pick another one.",
             );
             return;
         }
@@ -379,7 +387,7 @@ impl AppState {
         let snapshot = room.snapshot_for(peer_id, &self.ice_servers);
         let _ = tx.send(ServerMessage::RoomSnapshot { snapshot });
         room.broadcast(&ServerMessage::PeerJoined { peer: peer_info }, Some(peer_id));
-        room.broadcast_system_chat(format!("{clean_nick} bergabung ke room."));
+        room.broadcast_system_chat(format!("{clean_nick} joined the room."));
         guard
             .peer_to_room
             .insert(peer_id.to_string(), normalized_code.clone());
@@ -411,7 +419,7 @@ impl AppState {
                         },
                         None,
                     );
-                    room.broadcast_system_chat(format!("{nick} keluar dari room."));
+                    room.broadcast_system_chat(format!("{nick} left the room."));
 
                     if room.host_id == peer_id {
                         if let Some(new_host_id) = room.join_order.first().cloned() {
@@ -434,7 +442,7 @@ impl AppState {
                             );
                             if let Some(name) = new_host_nick {
                                 room.broadcast_system_chat(format!(
-                                    "{name} sekarang menjadi Host."
+                                    "{name} is now the host."
                                 ));
                             }
                         }
@@ -452,7 +460,7 @@ impl AppState {
     async fn set_host_only_control(&self, peer_id: &str, tx: &PeerTx, enabled: bool) {
         let mut guard = self.inner.write().await;
         let Some(room) = room_for_peer_mut(&mut guard, peer_id) else {
-            send_error(tx, ErrorCode::RoomNotFound, "Kamu belum berada di room.");
+            send_error(tx, ErrorCode::RoomNotFound, "You aren't in a room yet.");
             return;
         };
 
@@ -460,7 +468,7 @@ impl AppState {
             send_error(
                 tx,
                 ErrorCode::Unauthorized,
-                "Hanya Host yang dapat mengubah mode kontrol.",
+                "Only the host can change who controls playback.",
             );
             return;
         }
@@ -473,9 +481,9 @@ impl AppState {
             None,
         );
         let label = if enabled {
-            "Mode Host-only control diaktifkan."
+            "Only the host can control playback now."
         } else {
-            "Mode kontrol demokratis diaktifkan."
+            "Everyone can control playback now."
         };
         room.broadcast_system_chat(label);
     }
@@ -489,7 +497,7 @@ impl AppState {
     ) {
         let mut guard = self.inner.write().await;
         let Some(room) = room_for_peer_mut(&mut guard, peer_id) else {
-            send_error(tx, ErrorCode::RoomNotFound, "Kamu belum berada di room.");
+            send_error(tx, ErrorCode::RoomNotFound, "You aren't in a room yet.");
             return;
         };
 
@@ -498,7 +506,7 @@ impl AppState {
             send_error(
                 tx,
                 ErrorCode::Unauthorized,
-                "Mode Host-only control sedang aktif.",
+                "Only the host can control playback right now.",
             );
             let _ = tx.send(ServerMessage::PlaybackUpdated {
                 playback: current,
@@ -513,7 +521,7 @@ impl AppState {
                 send_error(
                     tx,
                     ErrorCode::StaleRevision,
-                    "State playback sudah berubah; menyelaraskan ulang.",
+                    "Someone just changed playback. Catching you up.",
                 );
                 let _ = tx.send(ServerMessage::PlaybackUpdated {
                     playback: current,
@@ -549,13 +557,13 @@ impl AppState {
                         send_error(
                             tx,
                             ErrorCode::InvalidMessage,
-                            "URL media harus menggunakan skema http:// atau https://.",
+                            "Please enter a video link starting with http:// or https://.",
                         );
                         return;
                     }
                 }
                 media.added_at_ms = now;
-                media_notice = Some(format!("Media diganti ke: {}", media.title));
+                media_notice = Some(format!("Now playing: {}", media.title));
                 room.playback.media = Some(media);
                 room.playback.is_playing = false;
                 room.playback.position_secs = 0.0;
@@ -644,21 +652,21 @@ impl AppState {
     async fn handle_chat(&self, peer_id: &str, tx: &PeerTx, text: String) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
-            send_error(tx, ErrorCode::InvalidMessage, "Pesan chat tidak boleh kosong.");
+            send_error(tx, ErrorCode::InvalidMessage, "Message cannot be empty.");
             return;
         }
         if trimmed.chars().count() > MAX_CHAT_MESSAGE_LEN {
             send_error(
                 tx,
                 ErrorCode::InvalidMessage,
-                format!("Pesan chat melebihi batas {MAX_CHAT_MESSAGE_LEN} karakter."),
+                format!("Messages can be up to {MAX_CHAT_MESSAGE_LEN} characters."),
             );
             return;
         }
 
         let mut guard = self.inner.write().await;
         let Some(room) = room_for_peer_mut(&mut guard, peer_id) else {
-            send_error(tx, ErrorCode::RoomNotFound, "Kamu belum berada di room.");
+            send_error(tx, ErrorCode::RoomNotFound, "You aren't in a room yet.");
             return;
         };
         let Some(sender) = room.peers.get(peer_id) else {
@@ -687,28 +695,28 @@ impl AppState {
     ) {
         let clean_title = title.trim();
         if clean_title.is_empty() {
-            send_error(tx, ErrorCode::InvalidMessage, "Judul item antrean wajib diisi.");
+            send_error(tx, ErrorCode::InvalidMessage, "Please add a title for this item.");
             return;
         }
         if kind == MediaSourceKind::Url && !url.as_deref().is_some_and(is_safe_media_url) {
             send_error(
                 tx,
                 ErrorCode::InvalidMessage,
-                "URL media harus menggunakan skema http:// atau https://.",
+                "Please enter a video link starting with http:// or https://.",
             );
             return;
         }
 
         let mut guard = self.inner.write().await;
         let Some(room) = room_for_peer_mut(&mut guard, peer_id) else {
-            send_error(tx, ErrorCode::RoomNotFound, "Kamu belum berada di room.");
+            send_error(tx, ErrorCode::RoomNotFound, "You aren't in a room yet.");
             return;
         };
         if !room.can_control(peer_id) {
             send_error(
                 tx,
                 ErrorCode::Unauthorized,
-                "Mode Host-only control sedang aktif.",
+                "Only the host can control playback right now.",
             );
             return;
         }
@@ -730,14 +738,14 @@ impl AppState {
     async fn handle_queue_remove(&self, peer_id: &str, tx: &PeerTx, item_id: String) {
         let mut guard = self.inner.write().await;
         let Some(room) = room_for_peer_mut(&mut guard, peer_id) else {
-            send_error(tx, ErrorCode::RoomNotFound, "Kamu belum berada di room.");
+            send_error(tx, ErrorCode::RoomNotFound, "You aren't in a room yet.");
             return;
         };
         if !room.can_control(peer_id) {
             send_error(
                 tx,
                 ErrorCode::Unauthorized,
-                "Mode Host-only control sedang aktif.",
+                "Only the host can control playback right now.",
             );
             return;
         }
@@ -749,14 +757,14 @@ impl AppState {
     async fn handle_queue_reorder(&self, peer_id: &str, tx: &PeerTx, ordered_ids: Vec<String>) {
         let mut guard = self.inner.write().await;
         let Some(room) = room_for_peer_mut(&mut guard, peer_id) else {
-            send_error(tx, ErrorCode::RoomNotFound, "Kamu belum berada di room.");
+            send_error(tx, ErrorCode::RoomNotFound, "You aren't in a room yet.");
             return;
         };
         if !room.can_control(peer_id) {
             send_error(
                 tx,
                 ErrorCode::Unauthorized,
-                "Mode Host-only control sedang aktif.",
+                "Only the host can control playback right now.",
             );
             return;
         }
@@ -781,20 +789,20 @@ impl AppState {
     async fn handle_queue_play(&self, peer_id: &str, tx: &PeerTx, item_id: String) {
         let mut guard = self.inner.write().await;
         let Some(room) = room_for_peer_mut(&mut guard, peer_id) else {
-            send_error(tx, ErrorCode::RoomNotFound, "Kamu belum berada di room.");
+            send_error(tx, ErrorCode::RoomNotFound, "You aren't in a room yet.");
             return;
         };
         if !room.can_control(peer_id) {
             send_error(
                 tx,
                 ErrorCode::Unauthorized,
-                "Mode Host-only control sedang aktif.",
+                "Only the host can control playback right now.",
             );
             return;
         }
 
         let Some(pos) = room.queue.iter().position(|item| item.id == item_id) else {
-            send_error(tx, ErrorCode::InvalidMessage, "Item antrean tidak ditemukan.");
+            send_error(tx, ErrorCode::InvalidMessage, "That item is no longer in the queue.");
             return;
         };
 
@@ -821,7 +829,7 @@ impl AppState {
         for peer in changed {
             room.broadcast(&ServerMessage::PeerUpdated { peer }, None);
         }
-        room.broadcast_system_chat(format!("Memutar dari antrean: {title}"));
+        room.broadcast_system_chat(format!("Playing next from queue: {title}"));
     }
 
     async fn handle_webrtc_signal(
@@ -833,7 +841,7 @@ impl AppState {
     ) {
         let guard = self.inner.read().await;
         let Some(room_code) = guard.peer_to_room.get(peer_id) else {
-            send_error(tx, ErrorCode::RoomNotFound, "Kamu belum berada di room.");
+            send_error(tx, ErrorCode::RoomNotFound, "You aren't in a room yet.");
             return;
         };
         let Some(room) = guard.rooms.get(room_code) else {
@@ -843,7 +851,7 @@ impl AppState {
             send_error(
                 tx,
                 ErrorCode::PeerNotFound,
-                "Target peer sudah keluar dari room.",
+                "That person has already left the room.",
             );
             return;
         };
@@ -978,10 +986,11 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                     state.handle_message(&peer_id, &tx, parsed).await;
                 }
                 Err(err) => {
+                    warn!(peer_id = %peer_id, "invalid client message: {err}");
                     send_error(
                         &tx,
                         ErrorCode::InvalidMessage,
-                        format!("Format pesan tidak valid: {err}"),
+                        "That action could not be understood. Please update Nobar and try again.",
                     );
                 }
             },
@@ -991,7 +1000,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                 send_error(
                     &tx,
                     ErrorCode::InvalidMessage,
-                    "Frame biner tidak didukung; gunakan JSON text frame.",
+                    "Unsupported message format received.",
                 );
             }
             Err(err) => {

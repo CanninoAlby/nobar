@@ -5,19 +5,22 @@ use nobar_protocol::IceServerConfig;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub const DEFAULT_SIGNALING_URL: &str = "ws://127.0.0.1:8787/ws";
+pub const DEFAULT_SIGNALING_URL: &str = match option_env!("NOBAR_DEFAULT_SIGNALING_URL") {
+    Some(url) => url,
+    None => "ws://127.0.0.1:8787/ws",
+};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    #[error("Format URL signaling tidak valid (gunakan ws:// atau wss://): {0}")]
+    #[error("Server address must start with ws:// or wss://: {0}")]
     InvalidSignalingUrl(String),
-    #[error("Konfigurasi ICE server tidak valid: {0}")]
+    #[error("Network relay setting is invalid: {0}")]
     InvalidIceServer(String),
-    #[error("Path binary tidak valid: {0}")]
+    #[error("App file path is invalid: {0}")]
     InvalidBinaryPath(String),
-    #[error("Gagal membaca/menulis file konfigurasi: {0}")]
+    #[error("Could not read or save settings file: {0}")]
     Io(#[from] std::io::Error),
-    #[error("Gagal serialisasi konfigurasi JSON: {0}")]
+    #[error("Settings file format could not be read: {0}")]
     Json(#[from] serde_json::Error),
 }
 
@@ -57,7 +60,7 @@ impl AppConfig {
         for server in &self.ice_servers {
             if server.urls.is_empty() {
                 return Err(ConfigError::InvalidIceServer(
-                    "daftar urls tidak boleh kosong".to_string(),
+                    "server address cannot be empty".to_string(),
                 ));
             }
             for u in &server.urls {
@@ -68,7 +71,7 @@ impl AppConfig {
                     || ut.starts_with("turns:");
                 if !ok {
                     return Err(ConfigError::InvalidIceServer(format!(
-                        "skema ICE tidak dikenal: {u}"
+                        "address must start with stun: or turn: ({u})"
                     )));
                 }
             }
@@ -78,7 +81,7 @@ impl AppConfig {
             if let Some(p) = path_opt {
                 if p.trim().is_empty() {
                     return Err(ConfigError::InvalidBinaryPath(format!(
-                        "path {label} tidak boleh hanya spasi"
+                        "{label} path cannot be blank spaces"
                     )));
                 }
             }
@@ -101,9 +104,6 @@ impl AppConfig {
             .ytdlp_path
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty());
-        if self.ice_servers.is_empty() {
-            self.ice_servers = IceServerConfig::default_public_stun();
-        }
         self
     }
 }
@@ -200,5 +200,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let loaded = load_config_from(&dir.path().join("absent.json")).unwrap();
         assert_eq!(loaded, AppConfig::default());
+    }
+
+    #[test]
+    fn normalized_preserves_empty_ice_servers() {
+        let cfg = AppConfig {
+            ice_servers: Vec::new(),
+            ..Default::default()
+        };
+        assert!(cfg.normalized().ice_servers.is_empty());
     }
 }

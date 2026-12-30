@@ -1,13 +1,34 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { AlertTriangle, CheckCircle2, Film, Settings, Users } from "lucide-react";
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Eye,
+  EyeOff,
+  Film,
+  Settings,
+  Users,
+} from "lucide-react";
 import {
   connectAndCreateRoom,
   connectAndJoinRoom,
   isTauriRuntime,
 } from "@/lib/tauri";
-import { useNobarStore } from "@/store/useNobarStore";
+import { parseInviteInput } from "@/lib/utils";
+import { isLocalhostUrl, useNobarStore } from "@/store/useNobarStore";
 
 type EntryTab = "create" | "join";
+const LAST_TAB_KEY = "nobar:lastLobbyTab";
+
+function loadInitialTab(): EntryTab {
+  try {
+    const saved = window.localStorage.getItem(LAST_TAB_KEY);
+    return saved === "join" ? "join" : "create";
+  } catch {
+    return "create";
+  }
+}
 
 export function LobbyView() {
   const {
@@ -19,16 +40,23 @@ export function LobbyView() {
     setConnecting,
     setError,
     setSettingsOpen,
+    setRoomPassword,
   } = useNobarStore();
 
-  const [tab, setTab] = useState<EntryTab>("create");
+  const [tab, setTab] = useState<EntryTab>(loadInitialTab);
   const [serverUrl, setServerUrl] = useState(config.signalingUrl);
   const [nickname, setNickname] = useState(config.defaultNickname ?? "");
   const [roomCode, setRoomCode] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [inviteNote, setInviteNote] = useState<string | null>(null);
   const [urlDirty, setUrlDirty] = useState(false);
   const [nickDirty, setNickDirty] = useState(false);
+
+  const createTabRef = useRef<HTMLButtonElement | null>(null);
+  const joinTabRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (!urlDirty) setServerUrl(config.signalingUrl);
@@ -41,6 +69,56 @@ export function LobbyView() {
   }, [config.defaultNickname, nickDirty]);
 
   const inTauri = isTauriRuntime();
+  const usingLocalServer = isLocalhostUrl(serverUrl);
+
+  const selectTab = (next: EntryTab) => {
+    setTab(next);
+    setFormError(null);
+    setInviteNote(null);
+    try {
+      window.localStorage.setItem(LAST_TAB_KEY, next);
+    } catch {
+      // Ignore storage errors
+    }
+  };
+
+  const handleTabKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Home" || e.key === "End") {
+      e.preventDefault();
+      const next: EntryTab =
+        e.key === "Home"
+          ? "create"
+          : e.key === "End"
+            ? "join"
+            : tab === "create"
+              ? "join"
+              : "create";
+      selectTab(next);
+      (next === "create" ? createTabRef.current : joinTabRef.current)?.focus();
+    }
+  };
+
+  const handleRoomCodeChange = (raw: string) => {
+    setInviteNote(null);
+    if (raw.includes("://") || raw.includes(" ") || raw.includes(":")) {
+      const parsed = parseInviteInput(raw);
+      if (parsed.roomCode) {
+        setRoomCode(parsed.roomCode);
+      }
+      if (parsed.password) {
+        setPassword(parsed.password);
+      }
+      if (parsed.serverUrl) {
+        setUrlDirty(true);
+        setServerUrl(parsed.serverUrl);
+      }
+      if (parsed.roomCode || parsed.password || parsed.serverUrl) {
+        setInviteNote("Invite details filled in automatically.");
+      }
+      return;
+    }
+    setRoomCode(raw.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8));
+  };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -50,25 +128,29 @@ export function LobbyView() {
     const cleanUrl = serverUrl.trim();
     const cleanNick = nickname.trim();
     if (!(cleanUrl.startsWith("ws://") || cleanUrl.startsWith("wss://"))) {
-      setFormError("URL signaling harus dimulai dengan ws:// atau wss://.");
+      setShowAdvanced(true);
+      setFormError(
+        "Server address must start with ws:// or wss://. Check Advanced below.",
+      );
       return;
     }
     if (cleanNick.length === 0 || cleanNick.length > 32) {
-      setFormError("Nickname wajib 1 sampai 32 karakter.");
+      setFormError("Please enter a display name (1 to 32 characters).");
       return;
     }
     if (tab === "join" && roomCode.trim().length < 4) {
-      setFormError("Masukkan kode room yang valid.");
+      setFormError("Room codes are 6 letters or numbers (for example: A7K2M9).");
       return;
     }
     if (!inTauri) {
       setFormError(
-        "Koneksi WebSocket & mpv berjalan di aplikasi desktop Tauri. Jalankan lewat tauri dev.",
+        "Live rooms and the video window require the Nobar desktop app.",
       );
       return;
     }
 
     setConnecting(true);
+    setRoomPassword(password.trim() ? password : null);
     try {
       if (tab === "create") {
         await connectAndCreateRoom(cleanUrl, cleanNick, password);
@@ -88,8 +170,8 @@ export function LobbyView() {
   const displayError = formError ?? lastError;
 
   return (
-    <main className="flex min-h-full flex-col justify-between bg-slate-950 p-3.5 text-slate-100">
-      <div className="mx-auto w-full max-w-sm space-y-3.5">
+    <main className="flex min-h-full flex-col justify-between bg-slate-950 p-4 text-slate-100">
+      <div className="mx-auto w-full max-w-sm space-y-4">
         <header className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
@@ -99,134 +181,123 @@ export function LobbyView() {
               </h1>
             </div>
             <p className="mt-1 text-sm text-slate-400">
-              Watch party desktop hibrid dengan mpv IPC dan WebRTC P2P.
+              Watch movies and videos together in sync.
             </p>
           </div>
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
-            aria-label="Buka pengaturan"
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-slate-800 bg-slate-900 text-slate-300 transition-colors hover:border-slate-700 hover:bg-slate-800 hover:text-slate-100"
+            aria-label="Open settings"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-md border border-slate-500 bg-slate-900 text-slate-200 transition-colors hover:bg-slate-800"
           >
             <Settings className="h-4 w-4" aria-hidden="true" />
           </button>
         </header>
 
         <section
-          aria-label="Status runtime lokal"
-          className="rounded-md border border-slate-800 bg-slate-900 px-3 py-2.5 text-xs"
+          aria-label="Video player status"
+          className="rounded-lg bg-slate-900 px-3.5 py-3 text-xs"
         >
           {binariesLoading ? (
-            <p className="text-slate-400">Memeriksa binary mpv dan yt-dlp...</p>
+            <p className="text-slate-300">Checking video player setup...</p>
           ) : binaries ? (
-            <div className="flex flex-col gap-1.5">
+            <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-400">mpv</span>
+                <span className="text-slate-300">Video player</span>
                 {binaries.mpv.available ? (
-                  <span className="inline-flex items-center gap-1 text-emerald-400">
-                    <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    Terdeteksi ({binaries.mpv.source})
+                  <span className="inline-flex items-center gap-1.5 font-medium text-emerald-400">
+                    <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                    Ready
                   </span>
                 ) : (
                   <button
                     type="button"
                     onClick={() => setSettingsOpen(true)}
-                    className="inline-flex items-center gap-1 text-amber-400 underline-offset-2 hover:underline"
+                    className="inline-flex min-h-8 items-center gap-1.5 font-medium text-amber-300 underline underline-offset-2 hover:text-amber-200"
                   >
-                    <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
-                    Belum ditemukan, atur path
+                    <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+                    Set up in Settings
                   </button>
                 )}
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-400">yt-dlp</span>
+                <span className="text-slate-300">Web video links</span>
                 {binaries.ytdlp.available ? (
-                  <span className="inline-flex items-center gap-1 text-emerald-400">
-                    <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    Terdeteksi ({binaries.ytdlp.source})
+                  <span className="inline-flex items-center gap-1.5 font-medium text-emerald-400">
+                    <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                    Ready
                   </span>
                 ) : (
-                  <span className="text-slate-400">Opsional untuk URL web</span>
+                  <span className="text-slate-400">Optional</span>
                 )}
               </div>
             </div>
           ) : (
-            <p className="text-slate-400">
+            <p className="text-slate-300">
               {inTauri
-                ? "Status binary belum diperiksa."
-                : "Mode pratinjau browser: kontrol mpv dan WebSocket dinonaktifkan."}
+                ? "Video player status hasn't loaded yet."
+                : "Browser preview mode: live rooms require the Nobar desktop app."}
             </p>
           )}
         </section>
 
-        <section className="rounded-lg border border-slate-800 bg-slate-900 p-4">
+        <section className="rounded-lg bg-slate-900 p-4">
           <div
             role="tablist"
-            aria-label="Mode masuk room"
+            aria-label="Room mode"
+            onKeyDown={handleTabKeyDown}
             className="mb-4 grid grid-cols-2 gap-1 rounded-md bg-slate-950 p-1"
           >
             <button
+              ref={createTabRef}
+              id="lobby-tab-create"
               type="button"
               role="tab"
               aria-selected={tab === "create"}
-              onClick={() => {
-                setTab("create");
-                setFormError(null);
-              }}
-              className={`min-h-10 rounded px-3 text-sm font-medium transition-colors ${
+              aria-controls="lobby-panel"
+              tabIndex={tab === "create" ? 0 : -1}
+              onClick={() => selectTab("create")}
+              className={`min-h-11 rounded px-3 text-sm font-medium transition-colors ${
                 tab === "create"
                   ? "bg-slate-800 text-slate-100"
                   : "text-slate-400 hover:text-slate-200"
               }`}
             >
-              Buat Room
+              Create Room
             </button>
             <button
+              ref={joinTabRef}
+              id="lobby-tab-join"
               type="button"
               role="tab"
               aria-selected={tab === "join"}
-              onClick={() => {
-                setTab("join");
-                setFormError(null);
-              }}
-              className={`min-h-10 rounded px-3 text-sm font-medium transition-colors ${
+              aria-controls="lobby-panel"
+              tabIndex={tab === "join" ? 0 : -1}
+              onClick={() => selectTab("join")}
+              className={`min-h-11 rounded px-3 text-sm font-medium transition-colors ${
                 tab === "join"
                   ? "bg-slate-800 text-slate-100"
                   : "text-slate-400 hover:text-slate-200"
               }`}
             >
-              Gabung Room
+              Join Room
             </button>
           </div>
 
-          <form onSubmit={handleSubmit} className="space-y-3" noValidate>
-            <div>
-              <label
-                htmlFor="lobby-server-url"
-                className="mb-1 block text-xs font-medium text-slate-300"
-              >
-                URL Signaling Server
-              </label>
-              <input
-                id="lobby-server-url"
-                type="url"
-                value={serverUrl}
-                onChange={(e) => {
-                  setUrlDirty(true);
-                  setServerUrl(e.target.value);
-                }}
-                placeholder="ws://127.0.0.1:8787/ws"
-                autoComplete="url"
-                className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-base text-slate-100 placeholder:text-slate-400 sm:text-sm"
-              />
-            </div>
-
+          <form
+            id="lobby-panel"
+            role="tabpanel"
+            aria-labelledby={tab === "create" ? "lobby-tab-create" : "lobby-tab-join"}
+            onSubmit={handleSubmit}
+            className="space-y-3.5"
+            noValidate
+          >
             <div>
               <label
                 htmlFor="lobby-nickname"
-                className="mb-1 block text-xs font-medium text-slate-300"
+                className="mb-1.5 block text-sm font-medium text-slate-200"
               >
-                Nickname
+                Display name
               </label>
               <input
                 id="lobby-nickname"
@@ -236,10 +307,10 @@ export function LobbyView() {
                   setNickDirty(true);
                   setNickname(e.target.value);
                 }}
-                placeholder="Nama panggilan kamu"
+                placeholder="Your name"
                 maxLength={32}
                 autoComplete="username"
-                className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-base text-slate-100 placeholder:text-slate-400 sm:text-sm"
+                className="min-h-11 w-full rounded-md border border-slate-500 bg-slate-950 px-3 py-2 text-base text-slate-100 placeholder:text-slate-400 sm:text-sm"
               />
             </div>
 
@@ -247,47 +318,108 @@ export function LobbyView() {
               <div>
                 <label
                   htmlFor="lobby-room-code"
-                  className="mb-1 block text-xs font-medium text-slate-300"
+                  className="mb-1.5 block text-sm font-medium text-slate-200"
                 >
-                  Kode Room
+                  Room code or invite link
                 </label>
                 <input
                   id="lobby-room-code"
                   type="text"
                   value={roomCode}
-                  onChange={(e) => setRoomCode(e.target.value.toUpperCase())}
-                  placeholder="Contoh: A7K2M9"
-                  maxLength={8}
+                  onChange={(e) => handleRoomCodeChange(e.target.value)}
+                  placeholder="6-character code, e.g. A7K2M9"
                   autoComplete="off"
-                  className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-base tracking-wider text-slate-100 placeholder:tracking-normal placeholder:text-slate-400 sm:text-sm"
+                  className="min-h-11 w-full rounded-md border border-slate-500 bg-slate-950 px-3 py-2 text-base tracking-wider text-slate-100 placeholder:tracking-normal placeholder:text-slate-400 sm:text-sm"
                 />
+                {inviteNote && (
+                  <p className="mt-1 text-xs text-emerald-400">{inviteNote}</p>
+                )}
               </div>
             )}
 
             <div>
               <label
                 htmlFor="lobby-password"
-                className="mb-1 block text-xs font-medium text-slate-300"
+                className="mb-1.5 block text-sm font-medium text-slate-200"
               >
-                Password Room (opsional)
+                Room password (optional)
               </label>
-              <input
-                id="lobby-password"
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Kosongkan jika tanpa password"
-                autoComplete={tab === "create" ? "new-password" : "current-password"}
-                className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-base text-slate-100 placeholder:text-slate-400 sm:text-sm"
-              />
+              <div className="relative">
+                <input
+                  id="lobby-password"
+                  type={showPassword ? "text" : "password"}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Leave blank for no password"
+                  autoComplete={tab === "create" ? "new-password" : "current-password"}
+                  className="min-h-11 w-full rounded-md border border-slate-500 bg-slate-950 py-2 pr-12 pl-3 text-base text-slate-100 placeholder:text-slate-400 sm:text-sm"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  aria-label={showPassword ? "Hide password" : "Show password"}
+                  aria-pressed={showPassword}
+                  className="absolute inset-y-0 right-0 flex w-11 items-center justify-center rounded-r-md text-slate-300 hover:text-slate-100"
+                >
+                  {showPassword ? (
+                    <EyeOff className="h-4 w-4" aria-hidden="true" />
+                  ) : (
+                    <Eye className="h-4 w-4" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
+            </div>
+
+            <div className="border-t border-slate-800 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowAdvanced((v) => !v)}
+                aria-expanded={showAdvanced}
+                className="flex min-h-9 w-full items-center justify-between text-xs font-medium text-slate-300 hover:text-slate-100"
+              >
+                <span>Advanced connection settings</span>
+                {showAdvanced ? (
+                  <ChevronUp className="h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <ChevronDown className="h-4 w-4" aria-hidden="true" />
+                )}
+              </button>
+
+              {showAdvanced && (
+                <div className="mt-2.5 space-y-2">
+                  <label
+                    htmlFor="lobby-server-url"
+                    className="block text-xs font-medium text-slate-300"
+                  >
+                    Connection server
+                  </label>
+                  <input
+                    id="lobby-server-url"
+                    type="url"
+                    value={serverUrl}
+                    onChange={(e) => {
+                      setUrlDirty(true);
+                      setServerUrl(e.target.value);
+                    }}
+                    placeholder="wss://your-server.example/ws"
+                    autoComplete="url"
+                    className="min-h-10 w-full rounded-md border border-slate-500 bg-slate-950 px-3 py-2 text-base text-slate-100 placeholder:text-slate-400 sm:text-xs"
+                  />
+                  {usingLocalServer && (
+                    <p className="text-xs text-amber-300">
+                      Currently set to this computer only (localhost). To invite friends over the internet, enter a shared wss:// server address.
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
 
             {displayError && (
               <div
                 role="alert"
-                className="flex items-start gap-2 rounded-md border border-rose-800 bg-rose-950/60 px-3 py-2 text-xs text-rose-200"
+                className="flex items-start gap-2 rounded-md border border-rose-500 bg-rose-950/70 px-3 py-2.5 text-xs text-rose-100"
               >
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" aria-hidden="true" />
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-300" aria-hidden="true" />
                 <span className="min-w-0 break-words">{displayError}</span>
               </div>
             )}
@@ -295,21 +427,21 @@ export function LobbyView() {
             <button
               type="submit"
               disabled={connecting}
-              className="flex min-h-11 w-full items-center justify-center gap-2 rounded-md bg-amber-500 px-4 py-2 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 active:bg-amber-600 disabled:bg-slate-700 disabled:text-slate-400"
+              className="flex min-h-12 w-full items-center justify-center gap-2 rounded-md bg-amber-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 active:bg-amber-600 disabled:bg-slate-700 disabled:text-slate-300"
             >
               <Users className="h-4 w-4" aria-hidden="true" />
               {connecting
-                ? "Menghubungkan..."
+                ? "Connecting..."
                 : tab === "create"
-                  ? "Buat Room Baru"
-                  : "Gabung ke Room"}
+                  ? "Create Room"
+                  : "Join Room"}
             </button>
           </form>
         </section>
       </div>
 
-      <footer className="mx-auto mt-3 w-full max-w-sm border-t border-slate-800 pt-2.5 text-center text-xs text-slate-400">
-        Room bersifat sementara di memori server, tanpa akun atau database.
+      <footer className="mx-auto mt-4 w-full max-w-sm border-t border-slate-800 pt-3 text-center text-xs text-slate-400">
+        No account needed. Rooms disappear automatically when everyone leaves.
       </footer>
     </main>
   );
